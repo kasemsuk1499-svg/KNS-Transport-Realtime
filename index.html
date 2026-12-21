@@ -4606,7 +4606,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       for(const file of Array.from(files || [])){
         try{
           const buffer = await fileEntryArrayBuffer(file);
-          if(!buffer) continue;
+          if(!buffer) throw new Error('ไม่พบข้อมูลไฟล์');
           const name = fileEntryName(file);
           const side = fileEntrySide(file);
           if(/\.csv$/i.test(name) || /^text\/csv/i.test(file?.type || '')){
@@ -4617,7 +4617,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           }
         }catch(err){
           console.error(err);
-          alert(`อ่านไฟล์ ${fileEntryName(file)} ไม่สำเร็จ`);
+          throw new Error(`อ่านไฟล์ ${fileEntryName(file)} ไม่สำเร็จ: ${err?.message || err}`);
         }
       }
       return records;
@@ -4704,7 +4704,7 @@ ${fileName}
         };
       }catch(err){
         console.error(err);
-        return null;
+        throw new Error(`อ่านไฟล์ Weekly ต้นฉบับจากฐานข้อมูลไม่สำเร็จ: ${err?.message || err}`);
       }
     }
 
@@ -4811,7 +4811,7 @@ ${fileName}
         return out;
       }catch(err){
         console.error(err);
-        return [];
+        throw new Error(`อ่านไฟล์ Plan STP/PTR จากฐานข้อมูลไม่สำเร็จ: ${err?.message || err}`);
       }
     }
 
@@ -5133,28 +5133,49 @@ ${fileName}
     }
 
     function weeklyOutboundUpdatedMonthIndexes(storedFiles, webRows, year, date=currentDate){
-      const week = weeklyOutboundRevisionWeek(date);
+      const selectedDate = String(date || todayLocal()).trim();
+      const week = weeklyOutboundRevisionWeek(selectedDate);
       const months = new Set();
+      const addMonth = (iso) => {
+        if(!String(iso).startsWith(`${year}-`)) return;
+        const monthIndex = Number(String(iso).slice(5,7)) - 1;
+        if(Number.isInteger(monthIndex) && monthIndex >= 0 && monthIndex <= 11) months.add(monthIndex);
+      };
 
-      // ไฟล์ STP/PTR จะปลดล็อกให้แก้เฉพาะเดือนที่ถูกตั้งไฟล์ใหม่ในรอบสัปดาห์นี้
+      // Export แบบเรียกเอง: อัปเดตเดือนที่ผู้ใช้เลือกได้ทุกวัน
+      // ไม่ต้องรอวันเสาร์ หรืออัปโหลดไฟล์ STP/PTR ซ้ำเพียงเพื่อปลดล็อกเดือน
+      addMonth(selectedDate);
+
+      // รักษาการอัปเดตเดือนอื่นที่มีความเคลื่อนไหวตามรอบเดิม
+      // และรวมงานใหม่หลังวันเสาร์จนถึงวันที่เลือก โดยใช้วันเสาร์ล่าสุดเป็นหัว Revise เหมือนเดิม
+      const nextDay = jsDateFromISO(selectedDate);
+      nextDay.setDate(nextDay.getDate() + 1);
+      const throughTime = Math.max(week.endTime, nextDay.getTime() - 1);
+      const throughISO = selectedDate > week.endISO ? selectedDate : week.endISO;
       for(const file of storedFiles || []){
         const savedAt = num(file?.savedAt);
         const monthKey = String(file?.monthKey || '').trim();
-        if(!savedAt || savedAt < week.startTime || savedAt > week.endTime) continue;
-        if(!monthKey.startsWith(`${year}-`)) continue;
-        const monthIndex = Number(monthKey.slice(5,7)) - 1;
-        if(Number.isInteger(monthIndex) && monthIndex >= 0 && monthIndex <= 11) months.add(monthIndex);
+        if(!savedAt || savedAt < week.startTime || savedAt > throughTime) continue;
+        addMonth(monthKey);
       }
-
-      // งานที่บันทึกในหน้า “ส่งออก” ภายในสัปดาห์ ถือเป็นการอัปเดตของเดือนนั้นด้วย
       for(const row of webRows || []){
         const iso = String(row?.date || '').trim();
-        if(iso < week.startISO || iso > week.endISO || !iso.startsWith(`${year}-`)) continue;
-        const monthIndex = Number(iso.slice(5,7)) - 1;
-        if(Number.isInteger(monthIndex) && monthIndex >= 0 && monthIndex <= 11) months.add(monthIndex);
+        if(iso < week.startISO || iso > throughISO) continue;
+        addMonth(iso);
       }
 
-      return { monthIndexes:Array.from(months).sort((a,b) => a - b), week };
+      return { monthIndexes:Array.from(months).sort((a,b) => a - b), week, throughISO };
+    }
+
+    function weeklyOutboundMonthsWithData(monthIndexes, combinedRecords, year){
+      const available = new Set();
+      for(const row of combinedRecords || []){
+        const iso = String(row?.date || '');
+        if(!iso.startsWith(`${year}-`) || num(row?.qty) <= 0) continue;
+        const monthIndex = Number(iso.slice(5,7)) - 1;
+        if(Number.isInteger(monthIndex) && monthIndex >= 0 && monthIndex <= 11) available.add(monthIndex);
+      }
+      return (monthIndexes || []).filter(index => available.has(index));
     }
 
     function cloneExcelObject(value){
@@ -6108,15 +6129,14 @@ ${fileName}
       return ws;
     }
 
-    async function exportWeeklyOutboundExcel(planFiles=null, templateFile=null){
+    async function exportWeeklyOutboundExcel(planFiles=null, templateFile=null, exportDate=currentDate){
       if(!ensureExcelLibrary()) return;
       if(currentPage !== OUTBOUND_PAGE){
         alert('ปุ่มนี้ใช้สำหรับหน้า “ส่งออก” เท่านั้น กรุณาเปิดหน้า ส่งออก ก่อน');
         return;
       }
-      const year = Number(currentDate.slice(0,4)) || new Date().getFullYear();
-      const monthIndex = Math.max(0, Math.min(11, (Number(currentDate.slice(5,7)) || 1) - 1));
-      const revisionDate = weeklyOutboundRevisionDate(currentDate);
+      const year = Number(exportDate.slice(0,4)) || new Date().getFullYear();
+      const revisionDate = weeklyOutboundRevisionDate(exportDate);
       const webRows = await getOutboundRowsForExportYear(year);
       const storedFiles = planFiles || await getStoredWeeklyOutboundPlanFilesForYear(year);
       const originalTemplate = templateFile || await getStoredWeeklyOutboundMasterTemplateFile(year);
@@ -6150,11 +6170,15 @@ ${fileName}
         return;
       }
 
-      // อัปเดตเฉพาะเดือนที่มีความเคลื่อนไหวในรอบสัปดาห์นี้เท่านั้น
-      // เดือนที่ไม่มีไฟล์ STP/PTR ใหม่และไม่มีงานส่งออกจริงในสัปดาห์ จะถือว่าสมบูรณ์
-      // และคงชีทของเดือนนั้นจากต้นฉบับไว้ทั้งเดือนโดยไม่สร้าง Revise/ใส่ศูนย์เพิ่ม
-      const weeklyUpdateScope = weeklyOutboundUpdatedMonthIndexes(storedFiles, webRows, year, currentDate);
-      const monthIndexesToUpdate = weeklyUpdateScope.monthIndexes;
+      // ดึงเดือนที่เลือกได้ทันทีทุกวัน + เดือนอื่นที่มีความเคลื่อนไหว
+      // เดือนที่ไม่พบข้อมูลที่ประมวลผลได้จะคงต้นฉบับไว้ ไม่ล้างยอดเดิมเป็นศูนย์
+      const weeklyUpdateScope = weeklyOutboundUpdatedMonthIndexes(storedFiles, webRows, year, exportDate);
+      const monthIndexesToUpdate = weeklyOutboundMonthsWithData(weeklyUpdateScope.monthIndexes, combined, year);
+      const skippedMonths = weeklyUpdateScope.monthIndexes.filter(index => !monthIndexesToUpdate.includes(index));
+      if(!monthIndexesToUpdate.length){
+        alert(`ไม่พบข้อมูล Weekly ที่ใช้ส่งออกได้สำหรับช่วงที่เลือก (${exportDate})\nกรุณาตรวจสอบไฟล์ STP/PTR และข้อมูลหน้า “ส่งออก”\nระบบยังไม่ได้แก้ไขหรือดาวน์โหลดไฟล์ต้นฉบับ`);
+        return;
+      }
       const sheetUpdates = [];
 
       try{
@@ -6182,7 +6206,7 @@ ${err?.message || err}`);
         weeklyOutboundPatchRecorder = null;
       }
 
-      const outputName = `Weekly Outbound Plan ${year} - 12 Months - ${currentDate}.xlsx`;
+      const outputName = `Weekly Outbound Plan ${year} - 12 Months - ${exportDate}.xlsx`;
       let outputBuffer = templateBuffer;
       try{
         // เขียนกลับทีละชีทลงสำเนาเดียวกัน เพื่อให้ไฟล์สุดท้ายมีข้อมูลครบทุกเดือนที่พบในอ้างอิง
@@ -6227,13 +6251,13 @@ ${err?.message || err}
       });
       const totalMatched = sheetUpdates.reduce((sum, item) => sum + item.matched, 0);
       const totalAdded = sheetUpdates.reduce((sum, item) => sum + item.added, 0);
-      const updateSummary = updateLines.length
-        ? updateLines.join('\n')
-        : 'ไม่มีเดือนที่อัปเดตในสัปดาห์นี้ — คงต้นฉบับ Weekly ครบทั้ง 12 เดือนไว้';
+      const updateSummary = updateLines.join('\n') + (skippedMonths.length
+        ? '\nคงชีทเดิมไว้ (ไม่พบข้อมูล): ' + skippedMonths.map(index => MONTH_SHORT_EN[index]).join(', ')
+        : '');
       alert(
         `ตรวจข้อมูล Weekly สำเร็จ • อัปเดต ${sheetUpdates.length} เดือน
 ` +
-        `รอบสัปดาห์ ${weeklyUpdateScope.week.startISO} ถึง ${weeklyUpdateScope.week.endISO}
+        `วันที่ดึงข้อมูล ${exportDate} • รอบ Revise ${revisionDate}
 
 ` +
         `${updateSummary}
@@ -6255,28 +6279,40 @@ ${err?.message || err}
         alert('ปุ่ม Export Weekly Outbound ใช้ในหน้า “ส่งออก” เท่านั้นค่ะ');
         return;
       }
-      const year = Number(currentDate.slice(0,4)) || new Date().getFullYear();
-      const [masterTemplate, storedFiles] = await Promise.all([
-        getStoredWeeklyOutboundMasterTemplateFile(year),
-        getStoredWeeklyOutboundPlanFilesForYear(year)
-      ]);
-      if(!masterTemplate){
-        alert(`กรุณากด “ตั้งไฟล์ต้นฉบับ Weekly 12 เดือน” แล้วเลือกไฟล์ต้นฉบับปี ${year} ก่อน
-
-ไฟล์ Export จะถูกสร้างแยกและจะไม่เขียนทับต้นฉบับ`);
-        weeklyOutboundTemplateInput.value = '';
-        weeklyOutboundTemplateInput.click();
-        return;
-      }
-      if(!storedFiles.length){
-        const ok = confirm('ยังไม่ได้ตั้งไฟล์ STP/PTR สำหรับปีนี้\n\nกด OK เพื่อตั้งไฟล์ STP ของเดือนที่เลือกก่อน หรือ Cancel เพื่อใช้ข้อมูลหน้าเว็บส่งออกอย่างเดียว');
-        if(ok){
-          weeklyOutboundStpInput.value = '';
-          weeklyOutboundStpInput.click();
+      const button = $("exportWeeklyOutboundBtn");
+      if(button.disabled) return;
+      const label = button.textContent;
+      const exportDate = currentDate;
+      button.disabled = true;
+      button.textContent = 'กำลังดึง Weekly…';
+      try{
+        const year = Number(exportDate.slice(0,4)) || new Date().getFullYear();
+        const [masterTemplate, storedFiles] = await Promise.all([
+          getStoredWeeklyOutboundMasterTemplateFile(year),
+          getStoredWeeklyOutboundPlanFilesForYear(year)
+        ]);
+        if(!masterTemplate){
+          alert(`กรุณากด “ตั้งไฟล์ต้นฉบับ Weekly 12 เดือน” แล้วเลือกไฟล์ต้นฉบับปี ${year} ก่อน\n\nไฟล์ Export จะถูกสร้างแยกและจะไม่เขียนทับต้นฉบับ`);
+          weeklyOutboundTemplateInput.value = '';
+          if(currentDate === exportDate) weeklyOutboundTemplateInput.click();
           return;
         }
+        if(!storedFiles.length){
+          const ok = confirm('ยังไม่ได้ตั้งไฟล์ STP/PTR สำหรับปีนี้\n\nกด OK เพื่อตั้งไฟล์ STP ของเดือนที่เลือกก่อน หรือ Cancel เพื่อใช้ข้อมูลหน้าเว็บส่งออกอย่างเดียว');
+          if(ok){
+            weeklyOutboundStpInput.value = '';
+            if(currentDate === exportDate) weeklyOutboundStpInput.click();
+            return;
+          }
+        }
+        await exportWeeklyOutboundExcel(storedFiles, masterTemplate, exportDate);
+      }catch(err){
+        console.error(err);
+        alert(`ดึง Weekly ไม่สำเร็จ\n${err?.message || err}\nยังไม่มีการเขียนทับต้นฉบับ กรุณาลองใหม่`);
+      }finally{
+        button.disabled = false;
+        button.textContent = label;
       }
-      await exportWeeklyOutboundExcel(storedFiles, masterTemplate);
     }
 
     async function exportWeeklyInboundExcel(){
@@ -6816,12 +6852,18 @@ ${err?.message || err}
     });
     weeklyOutboundStpInput.addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
-      if(file) await saveWeeklyOutboundPlanFile('STP', file);
+      if(file){
+        try{ await saveWeeklyOutboundPlanFile('STP', file); }
+        catch(err){ console.error(err); alert(`บันทึกไฟล์ STP ไม่สำเร็จ\n${err?.message || err}`); }
+      }
       e.target.value = "";
     });
     weeklyOutboundPtrInput.addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
-      if(file) await saveWeeklyOutboundPlanFile('PTR', file);
+      if(file){
+        try{ await saveWeeklyOutboundPlanFile('PTR', file); }
+        catch(err){ console.error(err); alert(`บันทึกไฟล์ PTR ไม่สำเร็จ\n${err?.message || err}`); }
+      }
       e.target.value = "";
     });
     $("exportBalanceExcelBtn").addEventListener("click", exportBalanceInboundExcel);
