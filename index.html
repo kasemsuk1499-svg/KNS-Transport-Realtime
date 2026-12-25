@@ -4285,7 +4285,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     function weeklyOutboundLoadRemark(type, qty){
       // JB ให้ฟิก Remark เป็นข้อความมาตรฐานเสมอ ไม่อิงจำนวนถุงที่คำนวณได้
       if(type === 'JB') return 'โหลดทั้งพาเลท ตู้ละ 20 ถุง';
-      const q = formatWeeklyQty(qty);
+      const n = Number(qty || 0);
+      let q = formatWeeklyQty(qty);
+      // อย่าปัดเศษที่หารตู้ไม่ลงตัวให้ดูเหมือนจำนวนเต็ม เช่น 800.004
+      if(Number.isFinite(n) && Math.abs(n - Math.round(n)) > 1e-8 && Number(q.replace(/,/g,'')) === Math.round(n)){
+        q = n.toLocaleString('en-US', {maximumFractionDigits:8});
+      }
       if(!q) return '';
       return `โหลดเรียงพื้น ตู้ละ ${q} ถุง`;
     }
@@ -5125,6 +5130,7 @@ ${fileName}
             refName:normalizeOutboundProductDisplay(rec.refName || rec.productName),
             type,
             webQty:0,
+            webBags:0,
             planQty:0,
             webRemarks:new Set(),
             planRemarks:new Set(),
@@ -5152,6 +5158,7 @@ ${fileName}
         const item = ensure(rec);
         if(!item) continue;
         item.webQty = mergeQty(item.webQty, rec.qty);
+        item.webBags += num(rec.qtyPerContainer) * num(rec.qty);
         if(rec.remark) item.webRemarks.add(rec.remark);
         if(rec.detailRemark) item.webDetails.add(rec.detailRemark);
         // ข้อมูลจากหน้าเว็บเป็นงานโหลดสำเร็จ ให้ใช้ชื่อ Item Number ในเว็บเป็นชื่อหลัก
@@ -5162,14 +5169,18 @@ ${fileName}
       return Array.from(map.values()).map(item => {
         const hasWeb = item.webQty > 0;
         const qty = hasWeb ? item.webQty : item.planQty;
-        const webFallbackRemark = weeklyOutboundLoadRemark(item.type, qty);
+        const webAverage = hasWeb ? item.webBags / item.webQty : 0;
+        const webFractional = item.type === 'PP' && webAverage > 0 && Math.abs(webAverage - Math.round(webAverage)) > 1e-8;
+        // ถ้าปริมาณโหลดจริงรวม / จำนวนตู้ไม่ลงตัว ให้โชว์ค่าเฉลี่ยที่เป็นเศษเพื่อเตือนใน Remark แถวใหม่
+        // แถวเดิมที่ผู้ใช้แก้ Remark ใน Excel แล้วจะยังใช้ข้อความเดิมเสมอ
+        const webFallbackRemark = weeklyOutboundLoadRemark(item.type, webAverage || qty);
         const planRemark = Array.from(item.planRemarks)[0] || weeklyOutboundLoadRemark(item.type, qty);
         return {
           ...item,
           qty,
           source:hasWeb ? 'WEB' : 'FILE',
           remark:hasWeb
-            ? (item.type === 'JB' ? webFallbackRemark : (Array.from(item.webRemarks)[0] || webFallbackRemark))
+            ? (item.type === 'JB' || webFractional ? webFallbackRemark : (Array.from(item.webRemarks)[0] || webFallbackRemark))
             : planRemark
         };
       }).filter(item => item.qty > 0).sort((a,b) => {
@@ -5817,11 +5828,111 @@ ${fileName}
       return true;
     }
 
+    // ใช้ Conditional Formatting เฉพาะพื้นหลังของ Remark: เมื่อผู้ใช้แก้ข้อความเป็นจำนวนเต็ม
+    // Excel จะคืนสีพื้นต้นฉบับทันที โดยไม่แตะข้อความ สูตร เส้นขอบ หรือสี Font ที่กำหนดไว้
+    const WEEKLY_FLOOR_WARNING_MARKER = 'KNS_FLOOR_FRACTION_V1';
+
+    function weeklyOutboundFloorWarningFormula(firstRow){
+      const remark = `SUBSTITUTE($D${firstRow}," ","")`;
+      const start = `SEARCH("ตู้ละ",${remark})+LEN("ตู้ละ")`;
+      const count = `MID(${remark},${start},SEARCH("ถุง",${remark},${start})-(${start}))`;
+      return `IFERROR(AND(N("${WEEKLY_FLOOR_WARNING_MARKER}")=0,ISNUMBER(SEARCH("โหลดเรียงพื้น",${remark})),ISERROR(SEARCH("โหลดทั้งพาเล",${remark})),MOD(VALUE(SUBSTITUTE(${count},",","")),1)<>0),FALSE)`;
+    }
+
+    function weeklyOutboundFloorWarningDxf(stylesDoc){
+      const root = stylesDoc.documentElement;
+      const make = name => stylesDoc.createElementNS(root.namespaceURI,name);
+      let dxfs = weeklyOutboundXmlDirectChildren(root,'dxfs')[0];
+      if(!dxfs){
+        dxfs = make('dxfs');
+        const after = Array.from(root.children || []).find(node=>['tableStyles','colors','extLst'].includes(node.localName));
+        root.insertBefore(dxfs,after || null);
+      }
+      const entries = weeklyOutboundXmlDirectChildren(dxfs,'dxf');
+      // Differential fill only; do not override red font or other template styles.
+      const existing = entries.findIndex(dxf=>{
+        const fill = weeklyOutboundXmlDirectChildren(dxf,'fill')[0];
+        const pattern = fill && weeklyOutboundXmlDirectChildren(fill,'patternFill')[0];
+        const fg = pattern && weeklyOutboundXmlDirectChildren(pattern,'fgColor')[0];
+        const bg = pattern && weeklyOutboundXmlDirectChildren(pattern,'bgColor')[0];
+        return Array.from(dxf.children || []).length === 1 &&
+          pattern?.getAttribute('patternType') === 'solid' &&
+          fg?.getAttribute('rgb') === 'FFFFFF00' && bg?.getAttribute('rgb') === 'FFFFFF00';
+      });
+      if(existing >= 0) return {id:existing,changed:false};
+      const dxf = make('dxf');
+      const fill = make('fill');
+      const pattern = make('patternFill');
+      pattern.setAttribute('patternType','solid');
+      for(const name of ['fgColor','bgColor']){
+        const color = make(name);
+        color.setAttribute('rgb','FFFFFF00');
+        pattern.appendChild(color);
+      }
+      fill.appendChild(pattern);
+      dxf.appendChild(fill);
+      dxfs.appendChild(dxf);
+      dxfs.setAttribute('count',String(entries.length+1));
+      return {id:entries.length,changed:true};
+    }
+
+    function weeklyOutboundApplyFloorWarning(sheetDoc, firstRow, lastRow, dxfId){
+      if(lastRow < firstRow) return false;
+      const root = sheetDoc.documentElement;
+      const make = name => sheetDoc.createElementNS(root.namespaceURI,name);
+      const groups = weeklyOutboundXmlDirectChildren(root,'conditionalFormatting');
+      const own = [];
+      const other = [];
+      for(const group of groups){
+        for(const rule of weeklyOutboundXmlDirectChildren(group,'cfRule')){
+          if(weeklyOutboundXmlDirectChildren(rule,'formula').some(f=>f.textContent.includes(WEEKLY_FLOOR_WARNING_MARKER))) own.push({group,rule});
+          else other.push(rule);
+        }
+      }
+      const sqref = firstRow === lastRow ? `D${firstRow}` : `D${firstRow}:D${lastRow}`;
+      const formulaText = weeklyOutboundFloorWarningFormula(firstRow);
+      if(own.length === 1 && own[0].group.getAttribute('sqref') === sqref &&
+         own[0].rule.getAttribute('dxfId') === String(dxfId) &&
+         own[0].rule.getAttribute('priority') === '1' &&
+         weeklyOutboundXmlDirectChildren(own[0].rule,'formula')[0]?.textContent === formulaText &&
+         other.every(rule=>Number(rule.getAttribute('priority')) > 1)) return false;
+      // Update only our own rule when the sheet grows, preserving user/template rules.
+      for(const {group,rule} of own){
+        group.removeChild(rule);
+        if(!weeklyOutboundXmlDirectChildren(group,'cfRule').length) root.removeChild(group);
+      }
+      // Give the yellow warning top priority; retain the relative order of existing rules.
+      if(other.some(rule=>Number(rule.getAttribute('priority')) <= 1)){
+        for(const rule of other) rule.setAttribute('priority',String(Number(rule.getAttribute('priority'))+1));
+      }
+      const group = make('conditionalFormatting');
+      group.setAttribute('sqref',sqref);
+      const rule = make('cfRule');
+      rule.setAttribute('type','expression');
+      rule.setAttribute('dxfId',String(dxfId));
+      rule.setAttribute('priority','1');
+      const formula = make('formula');
+      formula.textContent = formulaText;
+      rule.appendChild(formula);
+      group.appendChild(rule);
+      // Worksheet schema: conditionalFormatting follows mergeCells/phoneticPr
+      // and precedes dataValidations, hyperlinks, printing and drawing elements.
+      const after = Array.from(root.children || []).find(node=>[
+        'dataValidations','hyperlinks','printOptions','pageMargins','pageSetup','headerFooter',
+        'rowBreaks','colBreaks','customProperties','cellWatches','ignoredErrors','smartTags',
+        'drawing','legacyDrawing','legacyDrawingHF','picture','oleObjects','controls',
+        'webPublishItems','tableParts','extLst'
+      ].includes(node.localName));
+      root.insertBefore(group,after || null);
+      return true;
+    }
+
     async function weeklyOutboundApplyRemarkColors(buffer, workbook, year){
       const zip = await window.JSZip.loadAsync(buffer);
       const stylesPath = 'xl/styles.xml';
       const stylesDoc = weeklyOutboundXmlParse(await zip.file(stylesPath).async('string'),stylesPath);
       const resolver = weeklyOutboundRemarkStyleResolver(stylesDoc);
+      const warningDxf = weeklyOutboundFloorWarningDxf(stylesDoc);
       const workbookDoc = weeklyOutboundXmlParse(await zip.file('xl/workbook.xml').async('string'),'workbook.xml');
       const relsDoc = weeklyOutboundXmlParse(await zip.file('xl/_rels/workbook.xml.rels').async('string'),'workbook relationships');
       const sheetNodes = Array.from(workbookDoc.getElementsByTagNameNS('*','sheet'));
@@ -5843,9 +5954,11 @@ ${fileName}
         const path = weeklyOutboundNormalizeZipPath('xl',relationship.getAttribute('Target'));
         const sheetDoc = weeklyOutboundXmlParse(await zip.file(path).async('string'),path);
         let changed = false;
+        let lastRemarkRow = layout.firstDataRow;
         for(const cell of Array.from(sheetDoc.getElementsByTagNameNS('*','c'))){
           const parts = weeklyOutboundSplitCellRef(cell.getAttribute('r'));
           if(!parts || parts.col !== 'D' || parts.row <= layout.firstDataRow) continue;
+          lastRemarkRow = Math.max(lastRemarkRow,parts.row);
           const {text,rich} = weeklyOutboundXmlRemarkText(cell,sharedStrings);
           const argb = weeklyOutboundRemarkColor(text);
           if(!argb) continue;
@@ -5857,14 +5970,15 @@ ${fileName}
           }
           if(weeklyOutboundXmlColorRemarkRuns(sheetDoc,cell,rich,argb)) changed = true;
         }
+        if(weeklyOutboundApplyFloorWarning(sheetDoc,layout.firstDataRow+1,lastRemarkRow,warningDxf.id)) changed = true;
         if(changed){
           zip.file(path,weeklyOutboundXmlSerialize(sheetDoc));
           sheetsChanged++;
         }
       }
       resolver.verify();
-      if(!sheetsChanged && !resolver.changed()) return buffer;
-      if(resolver.changed()) zip.file(stylesPath,weeklyOutboundXmlSerialize(stylesDoc));
+      if(!sheetsChanged && !resolver.changed() && !warningDxf.changed) return buffer;
+      if(resolver.changed() || warningDxf.changed) zip.file(stylesPath,weeklyOutboundXmlSerialize(stylesDoc));
       return await zip.generateAsync({type:'arraybuffer',compression:'DEFLATE',compressionOptions:{level:6}});
     }
 
