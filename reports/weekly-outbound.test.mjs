@@ -39,7 +39,7 @@ test('selected month can be re-exported on every day of the week', () => {
   }
 });
 
-test('new uploads after Saturday can activate another month without changing the Saturday revise date', () => {
+test('new uploads after Saturday can activate another month while preserving the weekly search window', () => {
   const result = run('2026-12-01', [{ monthKey: '2026-11', savedAt: at('2026-12-01') }]);
   assert.deepEqual(result.monthIndexes, [10, 11]);
   assert.equal(result.week.endISO, '2026-11-28');
@@ -113,4 +113,43 @@ test('failed Plan file read is not silently treated as an empty plan', async () 
   });
   const fn = extract('async function parseWeeklyOutboundPlanFiles(', 'function weeklyOutboundTemplateYear(');
   await assert.rejects(vm.runInContext(fn + '\nparseWeeklyOutboundPlanFiles(files)', ctx), /bad\.xlsx/);
+});
+
+test('Revise header uses the exact export date, not the previous Saturday', () => {
+  for (const date of ['2026-12-19', '2026-12-20', '2026-12-21', '2026-12-25', '2026-12-26', '2027-01-01']) {
+    assert.equal(vm.runInContext(logic + '\nweeklyOutboundRevisionDate(' + JSON.stringify(date) + ')', vm.createContext({})), date);
+  }
+});
+
+test('25 Dec goes in a new Revise column; re-export on 25 Dec reuses it without overwriting 19 Dec', () => {
+  const toSerial = date => (Date.parse(date + 'T00:00:00Z') - Date.UTC(1899, 11, 30)) / 86400000;
+  const layout = { dateRow: 1, planHeaderRow: 2, qtyStartCol: 6, qtyEndCol: 22 };
+  const ws = {
+    '1,6': { t:'n', v:toSerial('2026-11-28'), z:'d-mmm-yy' },
+    '1,7': { t:'n', v:toSerial('2026-12-04'), z:'d-mmm-yy' },
+    '1,8': { t:'n', v:toSerial('2026-12-11'), z:'d-mmm-yy' },
+    '1,9': { t:'n', v:toSerial('2026-12-19'), z:'d-mmm-yy' },
+    '2,9': { t:'s', v:'Revise 3' }
+  };
+  const ctx = vm.createContext({
+    ws, layout,
+    cellAddr: (r,c) => [r,c].join(','),
+    XLSX: {SSF:{parse_date_code: value => {
+      const date = new Date(Date.UTC(1899,11,30) + value * 86400000);
+      return {y:date.getUTCFullYear(),m:date.getUTCMonth()+1,d:date.getUTCDate()};
+    }}},
+    excelSerialFromDate: date => (Date.UTC(date.getFullYear(),date.getMonth(),date.getDate()) - Date.UTC(1899,11,30)) / 86400000,
+    weeklyOutboundSetValue: (sheet,r,c,v,t,style) => sheet[[r,c].join(',')] = {...(style || {}),v,t}
+  });
+  const code = logic + '\n' +
+    extract('function weeklyOutboundCellDateISO(', 'function weeklyOutboundTemplateLayout(') + '\n' +
+    extract('function weeklyOutboundTargetRevisionColumn(', 'function weeklyOutboundFindDayBlocks(');
+  vm.runInContext(code,ctx);
+  for(let i=0;i<2;i++){
+    assert.equal(vm.runInContext("weeklyOutboundTargetRevisionColumn(ws, layout, weeklyOutboundRevisionDate('2026-12-25'))",ctx),10);
+    assert.equal(ws['1,9'].v,toSerial('2026-12-19'));
+    assert.equal(ws['1,10'].v,toSerial('2026-12-25'));
+    assert.equal(ws['2,10'].v,'Revise 4');
+    assert.equal(ws['1,11'],undefined);
+  }
 });

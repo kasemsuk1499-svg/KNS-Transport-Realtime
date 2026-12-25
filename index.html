@@ -5131,15 +5131,18 @@ ${fileName}
     }
 
     function weeklyOutboundRevisionDate(date=currentDate){
+      // หัว Revise ต้องตรงกับวันที่ดึงที่จับไว้ตอนกด Export และวันที่ท้ายชื่อไฟล์
+      // ไม่ย้อนกลับไปใช้วันเสาร์ล่าสุด
       const d = jsDateFromISO(date || todayLocal());
-      // ใช้วันเสาร์ล่าสุดเสมอ ป้องกันเปิดหน้าเว็บวันอื่นแล้วสร้าง Revise เป็นวันผิด
-      const daysSinceSaturday = (d.getDay() + 1) % 7;
-      d.setDate(d.getDate() - daysSinceSaturday);
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
     }
 
     function weeklyOutboundRevisionWeek(date=currentDate){
+      // ใช้รอบวันเสาร์เดิมเฉพาะการค้นหาเดือนอื่นที่มีข้อมูลเปลี่ยนแปลง
+      // ห้ามนำวันเสาร์นี้ไปใช้เป็นหัว Revise
       const end = jsDateFromISO(weeklyOutboundRevisionDate(date));
+      const daysSinceSaturday = (end.getDay() + 1) % 7;
+      end.setDate(end.getDate() - daysSinceSaturday);
       const start = new Date(end);
       start.setDate(start.getDate() - 6);
       const toISO = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -5166,7 +5169,7 @@ ${fileName}
       addMonth(selectedDate);
 
       // รักษาการอัปเดตเดือนอื่นที่มีความเคลื่อนไหวตามรอบเดิม
-      // และรวมงานใหม่หลังวันเสาร์จนถึงวันที่เลือก โดยใช้วันเสาร์ล่าสุดเป็นหัว Revise เหมือนเดิม
+      // และรวมงานใหม่หลังวันเสาร์จนถึงวันที่เลือก โดยหัว Revise ใช้วันที่เลือกจริง
       const nextDay = jsDateFromISO(selectedDate);
       nextDay.setDate(nextDay.getDate() + 1);
       const throughTime = Math.max(week.endTime, nextDay.getTime() - 1);
