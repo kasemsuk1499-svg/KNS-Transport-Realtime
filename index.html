@@ -3630,15 +3630,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const addr = cellAddr(row, col);
       const cell = ws[addr] || {};
       cell.v = value;
-      if(type) cell.t = type;
+      // aoa_to_sheet สร้างช่องว่างเป็น string; ต้องเปลี่ยนชนิดเมื่อเขียนตัวเลขจริง
+      cell.t = type || (typeof value === 'number' ? 'n' : typeof value === 'boolean' ? 'b' : 's');
       if(style) cell.s = style;
       ws[addr] = cell;
       return cell;
     }
 
-    function setFormula(ws, row, col, formula, style=null){
+    function setFormula(ws, row, col, formula, style=null, cachedValue){
       const addr = cellAddr(row, col);
-      ws[addr] = { t:'n', f:formula };
+      ws[addr] = { t:typeof cachedValue === 'string' ? 's' : 'n', f:formula };
+      if(cachedValue !== undefined) ws[addr].v = cachedValue;
       if(style) ws[addr].s = style;
     }
 
@@ -3936,12 +3938,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const fillBase = rowData.page === 'PTR' ? st.ptr : st.stp;
         const textBase = rowData.page === 'PTR' ? st.ptrText : st.stpText;
         const boldBase = rowData.page === 'PTR' ? st.ptrBold : st.stpBold;
+        // ตามต้นฉบับ Inbound: G:K ฟ้าอ่อน, L:R ฟ้าอมเขียว; PTR ทั้งช่วง G:R เหลือง
+        // เก็บสีตัวเลขตามเดิม (แผนน้ำเงิน / Actual แดง) และ Day/Date/JB/PP ยังคงพื้นขาว
+        const qtyFill = {fgColor:{rgb:rowData.page === 'PTR' ? 'FFFF00' : 'DAEEF3'}};
+        const planQtyStyle = {...st.blueNum, fill:qtyFill};
+        const actualQtyStyle = {...st.redNum, fill:qtyFill};
         const originalQty = num(rowData.originalQty);
         const dateKey = rowData.date;
         const truckKey = [rowData.date, rowData.page, rowData.tripNo].join('|');
 
-        if(!dateRanges.has(dateKey)) dateRanges.set(dateKey, {start:rowIndex, end:rowIndex});
-        dateRanges.get(dateKey).end = rowIndex;
+        if(!dateRanges.has(dateKey)) dateRanges.set(dateKey, {start:rowIndex, end:rowIndex, JB:0, PP:0});
+        const dateRange = dateRanges.get(dateKey);
+        dateRange.end = rowIndex;
+        if(type === 'JB' || type === 'PP') dateRange[type] += originalQty;
         if(!truckRanges.has(truckKey)) truckRanges.set(truckKey, {start:rowIndex, end:rowIndex, style:boldBase});
         truckRanges.get(truckKey).end = rowIndex;
 
@@ -3953,10 +3962,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         setCell(ws, rowIndex, col(5), rowData.productName || '', textBase); // Ref Name = Product name
         setCell(ws, rowIndex, col(6), type, boldBase);
         // Original Plan Q'ty ต้องเป็นตัวเลขจริงเท่านั้น ไม่ใช่สูตร/ข้อความ เพื่อให้ SUMIF/JB/PP คำนวณต่อได้ถูกต้อง
-        setCell(ws, rowIndex, col(7), originalQty, st.blueNum, 'n');         // Original Plan Q'ty
-        for(let c=8; c<=12; c++) setCell(ws, rowIndex, col(c), '', fillBase);
-        // Actual Ship > Pallet ใส่สูตร = Original Plan Q'ty ของแถวนั้น เพื่อให้ลากลงต่อได้
-        setFormula(ws, rowIndex, col(13), `${colName(7)}${rowIndex + 1}`, st.redNum);
+        setCell(ws, rowIndex, col(7), originalQty, planQtyStyle, 'n');        // Original Plan Q'ty
+        for(let c=8; c<=12; c++) setCell(ws, rowIndex, col(c), '', planQtyStyle);
+        // Actual Ship ยึด Original Plan ตามสูตรเดิม พร้อมค่าคำนวณเริ่มต้น
+        setFormula(ws, rowIndex, col(13), `${colName(7)}${rowIndex + 1}`, actualQtyStyle, originalQty);
         setCell(ws, rowIndex, col(14), '', st.normalBold);
         setCell(ws, rowIndex, col(15), '', st.normalBold);
         setCell(ws, rowIndex, col(16), '', st.normalBold);
@@ -3983,18 +3992,21 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           for(const c of [14,15,16]) ws['!merges'].push({s:{r:r1,c:col(c)}, e:{r:r2,c:col(c)}});
         }
         // JB / PP = SUMIF ตาม Type ของวันนั้น โดยอิงจากคอลัมน์ Actual Ship > Pallet
-        setFormula(ws, r1, col(14), `SUMIF($${colName(6)}${excelStart}:$${colName(6)}${excelEnd},"JB",$${colName(13)}${excelStart}:$${colName(13)}${excelEnd})`, st.normalBold);
-        setFormula(ws, r1, col(15), `SUMIF($${colName(6)}${excelStart}:$${colName(6)}${excelEnd},"PP",$${colName(13)}${excelStart}:$${colName(13)}${excelEnd})`, st.normalBold);
-        setFormula(ws, r1, col(16), `${colName(14)}${excelStart}+${colName(15)}${excelStart}`, st.normalBold);
+        setFormula(ws, r1, col(14), `SUMIF(${colName(6)}${excelStart}:${colName(6)}${excelEnd},"JB",${colName(13)}${excelStart}:${colName(13)}${excelEnd})`, st.normalBold, range.JB);
+        setFormula(ws, r1, col(15), `SUMIF(${colName(6)}${excelStart}:${colName(6)}${excelEnd},"PP",${colName(13)}${excelStart}:${colName(13)}${excelEnd})`, st.normalBold, range.PP);
+        setFormula(ws, r1, col(16), `${colName(14)}${excelStart}+${colName(15)}${excelStart}`, st.normalBold, range.JB + range.PP);
       }
 
       const totalRow = rowIndex + 1;
+      const totalPlan = dataRows.reduce((sum, item) => sum + num(item.originalQty), 0);
+      const totalJB = [...dateRanges.values()].reduce((sum, item) => sum + item.JB, 0);
+      const totalPP = [...dateRanges.values()].reduce((sum, item) => sum + item.PP, 0);
       setCell(ws, totalRow, col(6), 'Total', st.total);
-      setFormula(ws, totalRow, col(7), `SUM(${colName(7)}${bodyStart + 1}:${colName(7)}${rowIndex})`, st.total);
-      setFormula(ws, totalRow, col(13), `SUM(${colName(13)}${bodyStart + 1}:${colName(13)}${rowIndex})`, st.total);
-      setFormula(ws, totalRow, col(14), `SUM(${colName(14)}${bodyStart + 1}:${colName(14)}${rowIndex})`, st.total);
-      setFormula(ws, totalRow, col(15), `SUM(${colName(15)}${bodyStart + 1}:${colName(15)}${rowIndex})`, st.total);
-      setFormula(ws, totalRow, col(16), `SUM(${colName(16)}${bodyStart + 1}:${colName(16)}${rowIndex})`, st.total);
+      setFormula(ws, totalRow, col(7), `SUM(${colName(7)}${bodyStart + 1}:${colName(7)}${rowIndex})`, st.total, totalPlan);
+      setFormula(ws, totalRow, col(13), `SUM(${colName(13)}${bodyStart + 1}:${colName(13)}${rowIndex})`, st.total, totalPlan);
+      setFormula(ws, totalRow, col(14), `SUM(${colName(14)}${bodyStart + 1}:${colName(14)}${rowIndex})`, st.total, totalJB);
+      setFormula(ws, totalRow, col(15), `SUM(${colName(15)}${bodyStart + 1}:${colName(15)}${rowIndex})`, st.total, totalPP);
+      setFormula(ws, totalRow, col(16), `SUM(${colName(16)}${bodyStart + 1}:${colName(16)}${rowIndex})`, st.total, totalJB + totalPP);
       applyRangeStyle(ws, startRow, startCol, totalRow, absoluteTableEndCol, st.blank);
       ws['!autofilter'] = { ref: XLSX.utils.encode_range({s:{r:headerRow,c:startCol}, e:{r:Math.max(rowIndex, bodyStart + 1), c:absoluteTableEndCol}}) };
       ws['!freeze'] = { xSplit: 0, ySplit: bodyStart };
@@ -4006,80 +4018,87 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       return `${day} ${MONTH_SHORT_EN[monthIndex]} ${String(year).slice(2)}`;
     }
 
-    function createBalanceSheet(year, monthIndex, monthRows){
+    // ใช้เฉพาะน้ำหนักหรือยอดถุงที่จัดสรรจริง ไม่ใช้ sourceQty (สต็อกก่อนจัดสรร)
+    function balanceRowKg(row){
+      const kg = num(row?.kg);
+      if(kg > 0) return kg;
+      const bags = num(row?.bags);
+      const factor = packFactor(row?.packType);
+      return bags > 0 && factor > 0 ? bags * factor : 0;
+    }
+
+    function balanceDailyKg(rows){
+      const byDate = new Map();
+      for(const row of rows){
+        const kg = balanceRowKg(row);
+        if(row.date && kg > 0) byDate.set(row.date, (byDate.get(row.date) || 0) + kg);
+      }
+      return byDate;
+    }
+
+    function createBalanceSheet(year, monthIndex, monthRows, monthOutboundRows=[]){
       const st = excelBaseStyles();
       const days = monthDays(year, monthIndex);
       const aoa = Array.from({length: days + 10}, () => Array(6).fill(''));
       const ws = XLSX.utils.aoa_to_sheet(aoa);
-      ws['!cols'] = [{wch:3},{wch:16},{wch:15},{wch:15},{wch:15},{wch:18}];
+      ws['!cols'] = [{wch:3},{wch:22},{wch:15},{wch:15},{wch:15},{wch:18}];
       ws['!rows'] = Array.from({length: days + 10}, () => ({hpt:22}));
       ws['!merges'] = [{s:{r:0,c:1}, e:{r:0,c:5}}];
       setCell(ws, 0, 1, `Balance of product at KNS KORAT ${year}`, st.title);
       ['No.','Inbound (Ton.)','Outbound (Ton.)','Diff (Ton.)','Remark'].forEach((h, i) => setCell(ws, 1, 1+i, h, st.header));
 
-      const byDate = new Map();
-      for(const row of monthRows){
-        const key = row.date;
-        if(!key) continue;
-        const current = byDate.get(key) || { inboundTon:0, dataRows:0 };
-        current.inboundTon += num(row.kg) / 1000;
-        const hasInboundData = [
-          row.productName, row.batchNo, row.tankCode,
-          row.bags, row.kg, row.pallets
-        ].some(value => String(value ?? '').trim() !== '' && (typeof value !== 'number' || value !== 0));
-        if(hasInboundData) current.dataRows += 1;
-        byDate.set(key, current);
-      }
+      const inboundByDate = balanceDailyKg(monthRows);
+      const outboundByDate = balanceDailyKg(monthOutboundRows);
+      const tones = ['0000FF','00B050','FF0000'];
+      const weightStyle = (index, base=st.number) => ({
+        ...base, font:{...base.font, color:{rgb:tones[index]}}, numFmt:'#,##0.0'
+      });
+      const dailyValues = [[],[],[]];
 
       for(let day=1; day<=days; day++){
         const iso = `${year}-${String(monthIndex + 1).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
         const r = day + 1;
-        const dateInfo = byDate.get(iso);
-        const hasInbound = !!dateInfo && (dateInfo.dataRows > 0 || dateInfo.inboundTon > 0);
+        const excelRow = r + 1;
+        const inbound = inboundByDate.has(iso) ? inboundByDate.get(iso) / 1000 : null;
+        const outbound = outboundByDate.has(iso) ? outboundByDate.get(iso) / 1000 : null;
+        const hasMovement = inbound !== null || outbound !== null;
+        const difference = hasMovement ? (inbound ?? 0) - (outbound ?? 0) : null;
         const isSunday = jsDateFromISO(iso).getDay() === 0;
+        const noMovementStyle = isSunday ? st.redFill : st.orangeFill;
         setCell(ws, r, 1, monthDateLabel(year, monthIndex, day), st.balanceDate);
 
-        // วันอาทิตย์ที่ไม่มีรับเข้า = แถบแดง
-        // ถ้าวันอาทิตย์มีข้อมูลรับเข้า ให้แสดงข้อมูลตามปกติและไม่ใส่แถบแดง
-        if(isSunday && !hasInbound){
-          for(let c=2; c<=5; c++) setCell(ws, r, c, '', st.redFill);
-          continue;
-        }
-
-        // วันปกติที่ไม่มีข้อมูลรับเข้า = แถบส้ม พร้อมข้อความกำกับ
-        if(!hasInbound){
-          for(let c=2; c<=4; c++) setCell(ws, r, c, '', st.orangeFill);
-          setCell(ws, r, 5, 'ไม่รับเข้า', st.orangeText);
-          continue;
-        }
-
-        const inbound = dateInfo.inboundTon;
-        setCell(ws, r, 2, Number(inbound.toFixed(1)), st.number);
-        setCell(ws, r, 3, '', st.number);
-        setFormula(ws, r, 4, `IF(OR(C${r+1}<>",",D${r+1}<>","),C${r+1}-D${r+1},"")`.replace(/<>","/g,'<>""'), st.number);
-        setCell(ws, r, 5, '', st.text);
+        // เก็บเลขเป็น numeric โดยไม่ปัดเศษก่อนรวม แสดงผลทศนิยมหนึ่งตำแหน่งเท่านั้น
+        // วันที่ไม่มีแผนยังแก้ C/D ได้ใน Excel และสูตร E จะทำงานทันที
+        const inputStyle = index => hasMovement ? weightStyle(index) : {...noMovementStyle, numFmt:'#,##0.0'};
+        setCell(ws, r, 2, inbound ?? '', inputStyle(0));
+        setCell(ws, r, 3, outbound ?? '', inputStyle(1));
+        setFormula(ws, r, 4, `IF(COUNT(C${excelRow}:D${excelRow})=0,"",SUM(C${excelRow})-SUM(D${excelRow}))`, inputStyle(2), difference ?? '');
+        setCell(ws, r, 5, !hasMovement && !isSunday ? 'ไม่รับเข้า' : '', hasMovement ? st.text : (isSunday ? st.redFill : st.orangeText));
+        [inbound,outbound,difference].forEach((value,index) => { if(value !== null) dailyValues[index].push(value); });
       }
 
       const totalRow = days + 2;
       const avgRow = days + 3;
       setCell(ws, totalRow, 1, 'Total', st.total);
-      setFormula(ws, totalRow, 2, `SUM(C3:C${days+2})`, {...st.total, font:{...(st.total.font||{}), color:{rgb:'0000FF'}}});
-      setFormula(ws, totalRow, 3, `SUM(D3:D${days+2})`, {...st.total, font:{...(st.total.font||{}), color:{rgb:'00B050'}}});
-      setFormula(ws, totalRow, 4, `SUM(E3:E${days+2})`, {...st.total, font:{...(st.total.font||{}), color:{rgb:'FF0000'}}});
       setCell(ws, totalRow, 5, '', st.total);
-
       setCell(ws, avgRow, 1, 'Average Ton. / Day', st.normalBold);
-      setFormula(ws, avgRow, 2, `C${totalRow+1}/COUNT(C3:C${days+2})`, st.blueNum);
-      setFormula(ws, avgRow, 3, `D${totalRow+1}/COUNT(D3:D${days+2})`, {...st.normalBold, font:{bold:true, sz:10, color:{rgb:'00B050'}}, numFmt:'#,##0.0'});
-      setFormula(ws, avgRow, 4, `E${totalRow+1}/COUNT(E3:E${days+2})`, {...st.normalBold, font:{bold:true, sz:10, color:{rgb:'FF0000'}}, numFmt:'#,##0.0'});
       setCell(ws, avgRow, 5, '', st.normal);
+      for(let index=0; index<3; index++){
+        const col = index + 2;
+        const letter = XLSX.utils.encode_col(col);
+        const range = `${letter}3:${letter}${days+2}`;
+        const total = dailyValues[index].reduce((sum,value) => sum + value, 0);
+        setFormula(ws, totalRow, col, `SUM(${range})`, weightStyle(index,st.total), total);
+        const average = dailyValues[index].length ? total / dailyValues[index].length : '';
+        setFormula(ws, avgRow, col, `IFERROR(AVERAGE(${range}),"")`, weightStyle(index,st.normalBold), average);
+      }
 
       const noteRow = avgRow + 2;
       setCell(ws, noteRow, 1, 'อักษรสีน้ำเงิน คือ น้ำหนักของสินค้าที่รับเข้าโกดัง', st.blueText);
       ws['!merges'].push({s:{r:noteRow,c:1}, e:{r:noteRow,c:5}});
       setCell(ws, noteRow+1, 1, 'อักษรสีเขียว คือ น้ำหนักของสินค้าที่ส่งออกจากโกดัง', st.greenText);
       ws['!merges'].push({s:{r:noteRow+1,c:1}, e:{r:noteRow+1,c:5}});
-      setCell(ws, noteRow+2, 1, 'อักษรสีแดง คือ น้ำหนักของสินค้าที่ถูกจัดเก็บในโกดัง', st.redText);
+      setCell(ws, noteRow+2, 1, 'อักษรสีแดง คือ ผลต่างรับเข้า - ส่งออก (ไม่ใช่ยอดคงเหลือสะสม)', st.redText);
       ws['!merges'].push({s:{r:noteRow+2,c:1}, e:{r:noteRow+2,c:5}});
 
       applyRangeStyle(ws, 0, 1, avgRow, 5, st.blank);
@@ -6331,14 +6350,29 @@ ${err?.message || err}
     async function exportBalanceInboundExcel(){
       if(!ensureExcelLibrary()) return;
       const year = Number(currentDate.slice(0,4)) || new Date().getFullYear();
-      const rows = await getRowsForExportYear(year);
-      const wb = XLSX.utils.book_new();
-      for(let month=0; month<12; month++){
-        const monthRows = rows.filter(row => Number(String(row.date).slice(5,7)) === month + 1);
-        const ws = createBalanceSheet(year, month, monthRows);
-        XLSX.utils.book_append_sheet(wb, ws, sheetNameSafe(`Balance product ${year} ${MONTH_SHORT_EN[month]}`));
+      try{
+        const [rows,outboundRows] = await Promise.all([
+          getRowsForExportYear(year), getOutboundRowsForExportYear(year)
+        ]);
+        const wb = XLSX.utils.book_new();
+        for(let month=0; month<12; month++){
+          const monthRows = rows.filter(row => Number(String(row.date).slice(5,7)) === month + 1);
+          const monthOutboundRows = outboundRows.filter(row => Number(String(row.date).slice(5,7)) === month + 1);
+          const ws = createBalanceSheet(year, month, monthRows, monthOutboundRows);
+          XLSX.utils.book_append_sheet(wb, ws, sheetNameSafe(`Balance product ${year} ${MONTH_SHORT_EN[month]}`));
+        }
+        // ให้ Excel คำนวณใหม่อัตโนมัติเมื่อเปิดไฟล์หรือแก้ไขตัวเลข
+        const buffer = XLSX.write(wb, {bookType:'xlsx',type:'array',cellStyles:true});
+        const zip = await window.JSZip.loadAsync(buffer);
+        const path = 'xl/workbook.xml';
+        const doc = weeklyOutboundXmlParse(await zip.file(path).async('string'), 'workbook.xml');
+        weeklyOutboundXmlUpdateCalcProperties(doc);
+        zip.file(path, new XMLSerializer().serializeToString(doc));
+        downloadArrayBuffer(await zip.generateAsync({type:'arraybuffer'}), `Balance Inbound ${year}.xlsx`);
+      }catch(err){
+        console.error(err);
+        alert(`สร้าง Balance ไม่สำเร็จ: ${err?.message || err}`);
       }
-      downloadWorkbook(wb, `Balance Inbound ${year}.xlsx`);
     }
 
     function parseCSVLine(line){
