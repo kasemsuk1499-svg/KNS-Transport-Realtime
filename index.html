@@ -5691,6 +5691,183 @@ ${fileName}
       return after;
     }
 
+    // เลือกสีจากข้อความวิธีโหลดจริง ไม่สลับสีตามตำแหน่งแถวหรือสีเดิมของต้นฉบับ
+    function weeklyOutboundRemarkColor(value){
+      const text = String(value ?? '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF]/g,'');
+      const floor = text.includes('โหลดเรียงพื้น');
+      const pallet = /โหลดทั้งพาเล[ทต]/.test(text);
+      if(floor === pallet) return '';
+      return floor ? 'FFFF0000' : 'FF0000FF';
+    }
+
+    function weeklyOutboundXmlSetFontColor(doc, fontNode, argb){
+      const colors = weeklyOutboundXmlDirectChildren(fontNode,'color');
+      if(colors.length === 1 && colors[0].getAttribute('rgb')?.toUpperCase() === argb &&
+         !colors[0].hasAttribute('theme') && !colors[0].hasAttribute('indexed') && !colors[0].hasAttribute('tint') && !colors[0].hasAttribute('auto')) return false;
+      const color = doc.createElementNS(doc.documentElement.namespaceURI,'color');
+      color.setAttribute('rgb',argb);
+      if(colors.length){
+        fontNode.replaceChild(color,colors[0]);
+        for(const extra of colors.slice(1)) fontNode.removeChild(extra);
+      }else{
+        fontNode.appendChild(color);
+      }
+      return true;
+    }
+
+    // เปลี่ยนเฉพาะ Font ของ Remark โดย clone style เดิมและเพิ่มรายการใหม่ท้าย styles.xml
+    // index ของทุก style เดิม, สีพื้น, เส้นขอบ, font size และ alignment คงเดิม
+    function weeklyOutboundRemarkStyleResolver(stylesDoc){
+      const fontsNode = stylesDoc.getElementsByTagNameNS('*','fonts')[0];
+      const xfsNode = stylesDoc.getElementsByTagNameNS('*','cellXfs')[0];
+      if(!fontsNode || !xfsNode) throw new Error('ไฟล์ Weekly ไม่พบ fonts / cellXfs');
+      const fonts = weeklyOutboundXmlDirectChildren(fontsNode,'font');
+      const xfs = weeklyOutboundXmlDirectChildren(xfsNode,'xf');
+      const serialize = node => new XMLSerializer().serializeToString(node);
+      const originalFonts = fonts.map(serialize);
+      const originalXfs = xfs.map(serialize);
+      const fontIds = new Map(originalFonts.map((key,index)=>[key,index]));
+      const styleIds = new Map(originalXfs.map((key,index)=>[key,index]));
+      const cache = new Map();
+      let changed = false;
+      function resolve(styleId, argb){
+        const id = Number(styleId || 0);
+        const cacheKey = id + ':' + argb;
+        if(cache.has(cacheKey)) return cache.get(cacheKey);
+        const base = xfs[id];
+        const oldFontId = Number(base?.getAttribute('fontId') || 0);
+        const font = fonts[oldFontId];
+        if(!base || !font) throw new Error('ไม่พบ style/font ต้นฉบับของช่อง Remark');
+        const clone = font.cloneNode(true);
+        const colorChanged = weeklyOutboundXmlSetFontColor(stylesDoc,clone,argb);
+        if(!colorChanged && base.getAttribute('applyFont') !== '0'){
+          cache.set(cacheKey,id);
+          return id;
+        }
+        const fontKey = serialize(clone);
+        let fontId = fontIds.get(fontKey);
+        if(fontId === undefined){
+          fontId = fonts.length;
+          fontsNode.appendChild(clone);
+          fonts.push(clone);
+          fontIds.set(fontKey,fontId);
+          fontsNode.setAttribute('count',String(fonts.length));
+          changed = true;
+        }
+        const xf = base.cloneNode(true);
+        xf.setAttribute('fontId',String(fontId));
+        xf.setAttribute('applyFont','1');
+        const styleKey = serialize(xf);
+        let newId = styleIds.get(styleKey);
+        if(newId === undefined){
+          newId = xfs.length;
+          xfsNode.appendChild(xf);
+          xfs.push(xf);
+          styleIds.set(styleKey,newId);
+          xfsNode.setAttribute('count',String(xfs.length));
+          changed = true;
+        }
+        cache.set(cacheKey,newId);
+        return newId;
+      }
+      return {
+        resolve,
+        changed:()=>changed,
+        verify(){
+          if(originalFonts.some((value,i)=>value !== serialize(fonts[i])) || originalXfs.some((value,i)=>value !== serialize(xfs[i]))){
+            throw new Error('styles เดิมถูกเปลี่ยนระหว่างกำหนดสี Remark');
+          }
+        }
+      };
+    }
+
+    function weeklyOutboundXmlRemarkText(cell, sharedStrings){
+      const type = cell.getAttribute('t');
+      if(weeklyOutboundXmlDirectChildren(cell,'f').length) return {text:'',rich:null};
+      const value = weeklyOutboundXmlDirectChildren(cell,'v')[0]?.textContent ?? '';
+      const stringNode = type === 's' ? sharedStrings[Number(value)] : weeklyOutboundXmlDirectChildren(cell,'is')[0];
+      if(stringNode){
+        // อ่านเฉพาะข้อความจริง ไม่รวม phonetic run
+        const text = weeklyOutboundXmlDirectChildren(stringNode,'t').map(node=>node.textContent)
+          .concat(weeklyOutboundXmlDirectChildren(stringNode,'r').flatMap(run=>weeklyOutboundXmlDirectChildren(run,'t').map(node=>node.textContent))).join('');
+        return {text,rich:weeklyOutboundXmlDirectChildren(stringNode,'r').length ? stringNode : null};
+      }
+      return {text:type === 's' ? '' : value,rich:null};
+    }
+
+    function weeklyOutboundXmlColorRemarkRuns(sheetDoc,cell,rich,argb){
+      if(!rich) return false;
+      const inline = sheetDoc.createElementNS(sheetDoc.documentElement.namespaceURI,'is');
+      for(const child of Array.from(rich.children || [])) inline.appendChild(sheetDoc.importNode(child,true));
+      let changed = false;
+      for(const run of weeklyOutboundXmlDirectChildren(inline,'r')){
+        let properties = weeklyOutboundXmlDirectChildren(run,'rPr')[0];
+        if(!properties){
+          properties = sheetDoc.createElementNS(sheetDoc.documentElement.namespaceURI,'rPr');
+          run.insertBefore(properties,run.firstChild);
+          changed = true;
+        }
+        if(weeklyOutboundXmlSetFontColor(sheetDoc,properties,argb)) changed = true;
+      }
+      if(!changed) return false;
+      // อย่าแก้ shared string ร่วมกับช่องอื่น: แปลงเฉพาะ Remark นี้เป็น inline rich text
+      weeklyOutboundXmlClearCellContent(cell);
+      cell.setAttribute('t','inlineStr');
+      cell.appendChild(inline);
+      return true;
+    }
+
+    async function weeklyOutboundApplyRemarkColors(buffer, workbook, year){
+      const zip = await window.JSZip.loadAsync(buffer);
+      const stylesPath = 'xl/styles.xml';
+      const stylesDoc = weeklyOutboundXmlParse(await zip.file(stylesPath).async('string'),stylesPath);
+      const resolver = weeklyOutboundRemarkStyleResolver(stylesDoc);
+      const workbookDoc = weeklyOutboundXmlParse(await zip.file('xl/workbook.xml').async('string'),'workbook.xml');
+      const relsDoc = weeklyOutboundXmlParse(await zip.file('xl/_rels/workbook.xml.rels').async('string'),'workbook relationships');
+      const sheetNodes = Array.from(workbookDoc.getElementsByTagNameNS('*','sheet'));
+      const relationships = Array.from(relsDoc.getElementsByTagNameNS('*','Relationship'));
+      const sharedFile = zip.file('xl/sharedStrings.xml');
+      const sharedStrings = sharedFile
+        ? Array.from(weeklyOutboundXmlParse(await sharedFile.async('string'),'sharedStrings.xml').getElementsByTagNameNS('*','si'))
+        : [];
+      let sheetsChanged = 0;
+      // ใช้กับทุกชีทรายเดือน ทั้งแถวใหม่ แถวเดิม และเดือนที่ไม่ได้เปลี่ยน Revise ครั้งนี้
+      for(let month=0; month<12; month++){
+        const sheetName = findWeeklyOutboundTemplateSheetName(workbook,year,month);
+        if(!sheetName) continue;
+        const layout = weeklyOutboundTemplateLayout(workbook.Sheets[sheetName]);
+        const node = sheetNodes.find(item=>item.getAttribute('name')===sheetName);
+        const relId = node?.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships','id') || node?.getAttribute('r:id');
+        const relationship = relationships.find(item=>item.getAttribute('Id')===relId);
+        if(!relationship) throw new Error(`ไม่พบตำแหน่งชีท ${sheetName}`);
+        const path = weeklyOutboundNormalizeZipPath('xl',relationship.getAttribute('Target'));
+        const sheetDoc = weeklyOutboundXmlParse(await zip.file(path).async('string'),path);
+        let changed = false;
+        for(const cell of Array.from(sheetDoc.getElementsByTagNameNS('*','c'))){
+          const parts = weeklyOutboundSplitCellRef(cell.getAttribute('r'));
+          if(!parts || parts.col !== 'D' || parts.row <= layout.firstDataRow) continue;
+          const {text,rich} = weeklyOutboundXmlRemarkText(cell,sharedStrings);
+          const argb = weeklyOutboundRemarkColor(text);
+          if(!argb) continue;
+          const oldStyle = Number(cell.getAttribute('s') || 0);
+          const style = resolver.resolve(oldStyle,argb);
+          if(style !== oldStyle){
+            cell.setAttribute('s',String(style));
+            changed = true;
+          }
+          if(weeklyOutboundXmlColorRemarkRuns(sheetDoc,cell,rich,argb)) changed = true;
+        }
+        if(changed){
+          zip.file(path,weeklyOutboundXmlSerialize(sheetDoc));
+          sheetsChanged++;
+        }
+      }
+      resolver.verify();
+      if(!sheetsChanged && !resolver.changed()) return buffer;
+      if(resolver.changed()) zip.file(stylesPath,weeklyOutboundXmlSerialize(stylesDoc));
+      return await zip.generateAsync({type:'arraybuffer',compression:'DEFLATE',compressionOptions:{level:6}});
+    }
+
     function weeklyOutboundSetValue(ws, row, col, value, type=null, styleSourceCell=null){
       const addr = cellAddr(row, col);
       const cell = ws[addr] || {};
@@ -6390,7 +6567,8 @@ ${fileName}
             setCell(ws, r, 1, '', bodyBold);
             for(const c of [24,25,26,27]) setCell(ws, r, c, '', formulaStyle);
           }
-          const remarkStyle = item?.type === 'JB' ? remarkJB : (item?.type === 'PP' ? remarkPP : bodyText);
+          const remarkColor = weeklyOutboundRemarkColor(item?.remark);
+          const remarkStyle = remarkColor === 'FF0000FF' ? remarkJB : (remarkColor === 'FFFF0000' ? remarkPP : bodyText);
           setCell(ws, r, 2, item?.productName || '', bodyText);
           setCell(ws, r, 3, item?.remark || '', remarkStyle);
           setCell(ws, r, 4, item?.refName || item?.productName || '', bodyText);
@@ -6530,6 +6708,8 @@ ${err?.message || err}
         for(const update of sheetUpdates){
           await weeklyOutboundAssertColorsPreserved(templateBuffer, outputBuffer, update.sheetName);
         }
+        // หลังตรวจว่าโครงสร้างสีต้นฉบับไม่เสียแล้ว ค่อยกำหนดสีข้อความเฉพาะ Remark
+        outputBuffer = await weeklyOutboundApplyRemarkColors(outputBuffer, workbook, year);
       }catch(err){
         console.error(err);
         alert(`ตรวจสีไฟล์ Weekly ไม่ผ่าน
