@@ -1265,7 +1265,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
     import {
       getDatabase, ref, onValue, push, set, update as rawUpdate, remove as rawRemove, serverTimestamp,
-      onDisconnect, get
+      onDisconnect, get, runTransaction
     } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
     const firebaseConfig = {
@@ -4036,7 +4036,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       return byDate;
     }
 
-    function createBalanceSheet(year, monthIndex, monthRows, monthOutboundRows=[]){
+    function createBalanceSheet(year, monthIndex, monthRows, monthOutboundRows=[], throughDate=''){
       const st = excelBaseStyles();
       const days = monthDays(year, monthIndex);
       const aoa = Array.from({length: days + 10}, () => Array(6).fill(''));
@@ -4061,6 +4061,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const excelRow = r + 1;
         const inbound = inboundByDate.has(iso) ? inboundByDate.get(iso) / 1000 : null;
         const outbound = outboundByDate.has(iso) ? outboundByDate.get(iso) / 1000 : null;
+        const isAfterExport = !!throughDate && iso > throughDate;
         const hasMovement = inbound !== null || outbound !== null;
         const difference = hasMovement ? (inbound ?? 0) - (outbound ?? 0) : null;
         const isSunday = jsDateFromISO(iso).getDay() === 0;
@@ -4069,11 +4070,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
         // เก็บเลขเป็น numeric โดยไม่ปัดเศษก่อนรวม แสดงผลทศนิยมหนึ่งตำแหน่งเท่านั้น
         // วันที่ไม่มีแผนยังแก้ C/D ได้ใน Excel และสูตร E จะทำงานทันที
-        const inputStyle = index => hasMovement ? weightStyle(index) : {...noMovementStyle, numFmt:'#,##0.0'};
+        const inputStyle = index => hasMovement || isAfterExport ? weightStyle(index) : {...noMovementStyle, numFmt:'#,##0.0'};
         setCell(ws, r, 2, inbound ?? '', inputStyle(0));
         setCell(ws, r, 3, outbound ?? '', inputStyle(1));
         setFormula(ws, r, 4, `IF(COUNT(C${excelRow}:D${excelRow})=0,"",SUM(C${excelRow})-SUM(D${excelRow}))`, inputStyle(2), difference ?? '');
-        setCell(ws, r, 5, !hasMovement && !isSunday ? 'ไม่รับเข้า' : '', hasMovement ? st.text : (isSunday ? st.redFill : st.orangeText));
+        setCell(ws, r, 5, !hasMovement && !isSunday && !isAfterExport ? 'ไม่รับเข้า' : '', hasMovement || isAfterExport ? st.text : (isSunday ? st.redFill : st.orangeText));
         [inbound,outbound,difference].forEach((value,index) => { if(value !== null) dailyValues[index].push(value); });
       }
 
@@ -4666,7 +4667,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const targetRef = options?.asMaster
         ? weeklyOutboundTemplateMasterFileRef(year)
         : weeklyOutboundTemplateFileRef(year);
-      await set(targetRef, {
+      const payload = {
         year,
         name:fileName,
         type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -4674,8 +4675,16 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         savedAt:Date.now(),
         updatedAt:serverTimestamp(),
         templateRole:options?.asMaster ? 'COLOR_MASTER' : 'WORKING_COPY',
-        dataBase64:arrayBufferToBase64(safeBuffer)
-      });
+        dataBase64:arrayBufferToBase64(safeBuffer),
+        ...(options?.autoYearTemplate ? { autoYearTemplate:true, sourceYear:options.sourceYear || 0 } : {})
+      };
+      if(options?.ifMissing){
+        // ไม่เขียนทับต้นฉบับที่ผู้ใช้อื่นเพิ่งตั้งไว้พร้อมกัน
+        const result = await runTransaction(targetRef, existing => existing?.dataBase64 ? undefined : payload, {applyLocally:false});
+        return result.committed;
+      }
+      await set(targetRef, payload);
+      return true;
     }
 
     async function saveWeeklyOutboundTemplateFile(file){
@@ -4734,6 +4743,50 @@ ${fileName}
 
     async function getStoredWeeklyOutboundMasterTemplateFile(year=weeklyOutboundTemplateYear()){
       return await getStoredWeeklyOutboundTemplateEntry(weeklyOutboundTemplateMasterFileRef(year), year);
+    }
+
+    function weeklyOutboundYearWorkingFileRef(year){
+      return ref(db, `knsTransport/weeklyOutboundYearWorking/${year}`);
+    }
+
+    async function prepareWeeklyOutboundExportTemplate(year, exportDate, suppliedMaster=null){
+      let master = suppliedMaster || await getStoredWeeklyOutboundMasterTemplateFile(year);
+      if(!master){
+        const previous = await getStoredWeeklyOutboundMasterTemplateFile(year - 1);
+        const buffer = previous
+          ? await weeklyOutboundRolloverTemplate(await fileEntryArrayBuffer(previous), year - 1, year)
+          : createBlankWeeklyOutboundYear(year);
+        await saveWeeklyOutboundTemplateBuffer(year, buffer, `Weekly Outbound Master ${year} - 12 Months.xlsx`, {
+          asMaster:true, ifMissing:true, autoYearTemplate:true, sourceYear:previous ? year - 1 : 0
+        });
+        master = await getStoredWeeklyOutboundMasterTemplateFile(year);
+        if(!master) throw new Error(`ตั้งต้นฉบับปี ${year} ไม่สำเร็จ`);
+      }
+      // ต้นฉบับสีประจำปีคงไว้เปล่าเสมอ เก็บรอบที่ Export สำเร็จแยกต่างหาก
+      if(master.autoYearTemplate){
+        const working = await getStoredWeeklyOutboundTemplateEntry(weeklyOutboundYearWorkingFileRef(year), year);
+        if(working?.masterSavedAt === master.savedAt && working.exportDate <= exportDate){
+          return {...working, autoYearTemplate:true, sourceYear:master.sourceYear, masterSavedAt:master.savedAt, isWorkingCopy:true};
+        }
+      }
+      return {...master, masterSavedAt:master.savedAt, isWorkingCopy:false};
+    }
+
+    async function persistWeeklyOutboundYearWorking(template, exportDate, buffer, name){
+      if(!template?.autoYearTemplate) return false;
+      const year = weeklyOutboundTemplateYear(exportDate);
+      const payload = {
+        year, name, exportDate, masterSavedAt:template.masterSavedAt || 0,
+        savedAt:Date.now(), updatedAt:serverTimestamp(),
+        dataBase64:arrayBufferToBase64(buffer)
+      };
+      const result = await runTransaction(weeklyOutboundYearWorkingFileRef(year), existing => {
+        // การดึงย้อนหลังต้องไม่ล้างประวัติการดึงรอบใหม่กว่า
+        if(existing?.masterSavedAt > payload.masterSavedAt) return undefined;
+        if(existing?.masterSavedAt === payload.masterSavedAt && existing.exportDate > exportDate) return undefined;
+        return payload;
+      }, {applyLocally:false});
+      return result.committed;
     }
 
     function weeklyOutboundPlanMonthKey(date=currentDate){
@@ -4848,7 +4901,9 @@ ${fileName}
           getStoredWeeklyOutboundPlanFile('STP', monthKey),
           getStoredWeeklyOutboundPlanFile('PTR', monthKey)
         ]);
-        const masterText = masterTemplate ? `ต้นฉบับ 12 เดือน: ${masterTemplate.name}` : 'ต้นฉบับ 12 เดือน: ยังไม่ตั้งไฟล์';
+        const masterText = masterTemplate
+          ? `ต้นฉบับ 12 เดือน: ${masterTemplate.name}`
+          : `ปี ${year}: สร้างต้นฉบับเปล่าอัตโนมัติจากปี ${year - 1} เมื่อ Export (ถ้ามี)`;
         const stpText = stp ? `STP: ${stp.name}` : 'STP: ยังไม่ตั้งไฟล์';
         const ptrText = ptr ? `PTR: ${ptr.name}` : 'PTR: ยังไม่ตั้งไฟล์';
         weeklyOutboundPlanStatus.textContent = `${year} • ${masterText} • ${monthKey} • ${stpText} • ${ptrText}`;
@@ -5428,8 +5483,10 @@ ${fileName}
       return cellElement;
     }
 
-    function weeklyOutboundXmlApplyCell(sheetDoc, addr, finalCell, styleIdByKey){
-      const cellElement = weeklyOutboundXmlEnsureCell(sheetDoc, addr, styleIdByKey, finalCell);
+    function weeklyOutboundXmlApplyCell(sheetDoc, addr, finalCell, styleIdByKey, cellsByAddress=null){
+      // ต้นฉบับทั้งปีมีเซลล์หลักหมื่น: ใช้ index แทนการค้นหาทุกแถวซ้ำทุกเซลล์
+      const cellElement = cellsByAddress?.get(addr) || weeklyOutboundXmlEnsureCell(sheetDoc, addr, styleIdByKey, finalCell);
+      if(cellsByAddress) cellsByAddress.set(addr, cellElement);
       weeklyOutboundXmlClearCellContent(cellElement);
 
       if(finalCell?.f){
@@ -5569,8 +5626,9 @@ ${fileName}
       }
 
       const finalWs = workbook.Sheets[sheetName];
+      const cellsByAddress = new Map(Array.from(sheetDoc.getElementsByTagNameNS('*','c'), node => [node.getAttribute('r'),node]));
       for(const addr of (patchRecorder?.changedCells || [])){
-        weeklyOutboundXmlApplyCell(sheetDoc, addr, finalWs?.[addr], styleIdByKey);
+        weeklyOutboundXmlApplyCell(sheetDoc, addr, finalWs?.[addr], styleIdByKey, cellsByAddress);
       }
       weeklyOutboundXmlReplaceMerges(sheetDoc, finalWs?.['!merges'] || []);
       weeklyOutboundXmlSetSimpleRef(sheetDoc, 'dimension', finalWs?.['!ref'] || 'A1');
@@ -6040,6 +6098,201 @@ ${fileName}
       setTimeout(() => URL.revokeObjectURL(url), 1500);
     }
 
+    function weeklyOutboundResetSheetForYear(ws, sourceYear, year, monthIndex){
+      const layout = weeklyOutboundTemplateLayout(ws);
+      const oldDays = monthDays(sourceYear, monthIndex);
+      const days = monthDays(year, monthIndex);
+      const blocks = weeklyOutboundFindDayBlocks(ws, layout, sourceYear, monthIndex);
+      const oldPrefix = `${sourceYear}-${String(monthIndex + 1).padStart(2,'0')}-`;
+      if(blocks.length !== oldDays || blocks.some((block,index) => block.date !== oldPrefix + String(index + 1).padStart(2,'0'))){
+        throw new Error(`ต้นฉบับ ${MONTH_SHORT_EN[monthIndex]} ${sourceYear} มีปฏิทินไม่ครบหรือวันที่ไม่ตรง ไม่สามารถสร้างปีใหม่อย่างปลอดภัยได้`);
+      }
+
+      // ล้างวัน Revise เก่าทั้งหมด แต่เก็บช่อง Original / Revise + สีและรูปแบบเดิม
+      for(let c=layout.qtyStartCol; c<=layout.qtyEndCol; c++) weeklyOutboundClearCell(ws, layout.dateRow, c);
+      const title = `ตารางสรุปขาออก (Outbound) ตั้งแต่ 1 ถึง ${days} ${MONTH_FULL_TH[monthIndex]} ${String(year + 543).slice(-2)}`;
+      let titleFound = false;
+      for(let r=0; r<layout.firstDataRow; r++){
+        for(let c=0; c<layout.qtyStartCol; c++){
+          const cell = ws[cellAddr(r,c)];
+          if(/Outbound|ตารางสรุปขาออก/i.test(String(cell?.v || ''))){
+            weeklyOutboundSetValue(ws, r, c, title, 's', cell);
+            titleFound = true;
+            break;
+          }
+        }
+        if(titleFound) break;
+      }
+      if(!titleFound) weeklyOutboundSetValue(ws, layout.planHeaderRow, 1, title, 's', ws[cellAddr(layout.planHeaderRow,1)]);
+
+      // ปีอธิกสุรทิน: เพิ่มบล็อกวันที่ 29 โดยคัดลอกรูปแบบทุกแถวจากวันที่ 28
+      if(days > oldDays){
+        const last = blocks[blocks.length - 1];
+        const size = last.end - last.start + 1;
+        for(let offset=0; offset<size; offset++) weeklyOutboundInsertRows(ws, last.end + 1 + offset, 1, last.start + offset);
+        const newBlock = {start:last.end + 1,end:last.end + size};
+        blocks.push(newBlock);
+        ws['!merges'] = ws['!merges'] || [];
+        if(size > 1) ws['!merges'].push({s:{r:newBlock.start,c:1},e:{r:newBlock.end,c:1}});
+      }
+
+      const prefix = `${year}-${String(monthIndex + 1).padStart(2,'0')}-`;
+      for(const [index,block] of blocks.entries()){
+        const dateStyleSource = ws[cellAddr(block.start,1)];
+        const numericDate = dateStyleSource?.t === 'n';
+        const dateFormat = dateStyleSource?.z;
+        // ล้างทั้งสินค้า แบช/หมายเหตุ จำนวน Original/Revise Actual และค่าค้างจากปีก่อน
+        for(let r=block.start; r<=block.end; r++){
+          for(let c=0; c<=layout.statusCol; c++) weeklyOutboundClearCell(ws, r, c);
+        }
+        if(index >= days) continue; // 29 ก.พ. ของปีก่อนไม่เป็นวันของปีใหม่; คงพื้นที่ว่างของต้นฉบับ
+        const iso = prefix + String(index + 1).padStart(2,'0');
+        const date = jsDateFromISO(iso);
+        weeklyOutboundSetValue(ws, block.start, 0, DAY_TH[date.getDay()], 's', ws[cellAddr(block.start,0)]);
+        const dateCell = weeklyOutboundSetValue(ws, block.start, 1,
+          numericDate ? excelSerialFromDate(date) : dayDateText(iso), numericDate ? 'n' : 's', ws[cellAddr(block.start,1)]);
+        if(numericDate) dateCell.z = dateFormat || 'd-mmm-yy';
+      }
+
+      // สร้างสูตรและ merge ใหม่ตามปฏิทินปีใหม่ ไม่ใช้ค่าผลลัพธ์เก่า
+      const newBlocks = weeklyOutboundRebuildDayMergesAndFormulas(ws, layout, year, monthIndex);
+      if(newBlocks.length !== days || newBlocks.some((block,index) => block.date !== prefix + String(index + 1).padStart(2,'0'))){
+        throw new Error(`ปฏิทิน ${MONTH_SHORT_EN[monthIndex]} ${year} ไม่ครบหลังขึ้นปีใหม่`);
+      }
+      return newBlocks;
+    }
+
+    async function weeklyOutboundRenameYearSheets(buffer, renameMap){
+      const zip = await window.JSZip.loadAsync(buffer);
+      const workbookPath = 'xl/workbook.xml';
+      const relsPath = 'xl/_rels/workbook.xml.rels';
+      const workbookDoc = weeklyOutboundXmlParse(await zip.file(workbookPath).async('string'), 'workbook.xml');
+      const rename = text => {
+        let value = String(text ?? '');
+        for(const [before,after] of Object.entries(renameMap)) value = value.split(before).join(after);
+        return value;
+      };
+      for(const node of Array.from(workbookDoc.getElementsByTagNameNS('*','sheet'))){
+        const oldName = node.getAttribute('name');
+        if(renameMap[oldName]) node.setAttribute('name', renameMap[oldName]);
+      }
+      for(const node of Array.from(workbookDoc.getElementsByTagNameNS('*','definedName'))){
+        node.textContent = rename(node.textContent);
+      }
+      weeklyOutboundXmlUpdateCalcProperties(workbookDoc);
+      zip.file(workbookPath, weeklyOutboundXmlSerialize(workbookDoc));
+      // ล้าง calcChain เก่าให้ครบทั้งไฟล์และ metadata
+      const relsDoc = weeklyOutboundXmlParse(await zip.file(relsPath).async('string'), 'workbook relationships');
+      for(const node of Array.from(relsDoc.getElementsByTagNameNS('*','Relationship'))){
+        if(String(node.getAttribute('Type')).endsWith('/calcChain')) node.parentNode.removeChild(node);
+      }
+      zip.file(relsPath, weeklyOutboundXmlSerialize(relsDoc));
+      const typesPath = '[Content_Types].xml';
+      const typesDoc = weeklyOutboundXmlParse(await zip.file(typesPath).async('string'), typesPath);
+      for(const node of Array.from(typesDoc.getElementsByTagNameNS('*','Override'))){
+        if(String(node.getAttribute('PartName')) === '/xl/calcChain.xml') node.parentNode.removeChild(node);
+      }
+      zip.file(typesPath, weeklyOutboundXmlSerialize(typesDoc));
+      zip.remove('xl/calcChain.xml');
+
+      // ปรับชื่อชีทใน metadata และสูตรที่อ้างอิงชีทอื่น โดยไม่แก้ styles.xml
+      const appPath = 'docProps/app.xml';
+      if(zip.file(appPath)){
+        const appDoc = weeklyOutboundXmlParse(await zip.file(appPath).async('string'), appPath);
+        for(const node of Array.from(appDoc.getElementsByTagNameNS('*','lpstr'))){
+          if(renameMap[node.textContent]) node.textContent = renameMap[node.textContent];
+        }
+        zip.file(appPath, weeklyOutboundXmlSerialize(appDoc));
+      }
+
+      const sharedIndices = new Set();
+      for(const path of Object.keys(zip.files).filter(key => /^xl\/worksheets\/[^/]+\.xml$/.test(key))){
+        const doc = weeklyOutboundXmlParse(await zip.file(path).async('string'), path);
+        let changed = false;
+        for(const node of Array.from(doc.getElementsByTagNameNS('*','f'))){
+          const before = node.textContent;
+          const after = rename(before);
+          if(before !== after){ node.textContent = after; changed = true; }
+        }
+        for(const node of Array.from(doc.getElementsByTagNameNS('*','c'))){
+          if(node.getAttribute('t') !== 's') continue;
+          const value = weeklyOutboundXmlDirectChildren(node,'v')[0]?.textContent;
+          if(value !== undefined) sharedIndices.add(Number(value));
+        }
+        if(changed) zip.file(path, weeklyOutboundXmlSerialize(doc));
+      }
+      // ลบข้อความปีก่อนที่ไม่ได้ถูกใช้ออกจาก sharedStrings โดยคง index เดิม
+      const sharedPath = 'xl/sharedStrings.xml';
+      if(zip.file(sharedPath)){
+        const doc = weeklyOutboundXmlParse(await zip.file(sharedPath).async('string'), sharedPath);
+        Array.from(doc.getElementsByTagNameNS('*','si')).forEach((node,index) => {
+          if(sharedIndices.has(index)) return;
+          while(node.firstChild) node.removeChild(node.firstChild);
+          node.appendChild(doc.createElementNS(doc.documentElement.namespaceURI, 't'));
+        });
+        zip.file(sharedPath, weeklyOutboundXmlSerialize(doc));
+      }
+      return await zip.generateAsync({type:'arraybuffer',compression:'DEFLATE',compressionOptions:{level:6}});
+    }
+
+    async function weeklyOutboundRolloverTemplate(previousBuffer, sourceYear, year){
+      if(!previousBuffer) throw new Error('อ่านต้นฉบับปีที่แล้วไม่สำเร็จ');
+      const workbook = XLSX.read(previousBuffer, {type:'array',cellStyles:true,cellDates:false,cellFormula:true,sheetStubs:true});
+      const missing = weeklyOutboundMissingMonthSheets(workbook, sourceYear);
+      if(missing.length) throw new Error(`ต้นฉบับปีที่แล้วไม่ครบ 12 เดือน: ${missing.join(', ')}`);
+      // ไม่คัดลอกชีทอื่นที่อาจมีข้อมูลปีก่อนติดมาด้วย
+      if(workbook.SheetNames.length !== 12) throw new Error('ต้นฉบับปีที่แล้วต้องมีเฉพาะ 12 ชีทรายเดือน');
+      let output = previousBuffer;
+      const renameMap = {};
+      for(let monthIndex=0; monthIndex<12; monthIndex++){
+        const sheetName = findWeeklyOutboundTemplateSheetName(workbook, sourceYear, monthIndex);
+        const ws = workbook.Sheets[sheetName];
+        const originalStyleKeys = weeklyOutboundCaptureOriginalStyleKeys(ws);
+        const patchRecorder = {changedCells:new Set(),insertions:[]};
+        weeklyOutboundPatchRecorder = patchRecorder;
+        try{
+          weeklyOutboundResetSheetForYear(ws, sourceYear, year, monthIndex);
+          output = await weeklyOutboundWritePreservingTemplateStyles(output, workbook, sheetName, patchRecorder, originalStyleKeys);
+          await weeklyOutboundAssertColorsPreserved(previousBuffer, output, sheetName);
+        }finally{
+          weeklyOutboundPatchRecorder = null;
+        }
+        renameMap[sheetName] = sheetName.replace(String(sourceYear), String(year));
+      }
+      output = await weeklyOutboundRenameYearSheets(output, renameMap);
+      const verify = XLSX.read(output,{type:'array',cellDates:false,cellFormula:true});
+      if(weeklyOutboundMissingMonthSheets(verify,year).length) throw new Error('ตรวจชื่อชีทปีใหม่ไม่ผ่าน');
+      for(let monthIndex=0; monthIndex<12; monthIndex++){
+        const ws = verify.Sheets[findWeeklyOutboundTemplateSheetName(verify,year,monthIndex)];
+        const layout = weeklyOutboundTemplateLayout(ws);
+        const blocks = weeklyOutboundFindDayBlocks(ws,layout,year,monthIndex);
+        const prefix = `${year}-${String(monthIndex+1).padStart(2,'0')}-`;
+        if(blocks.length !== monthDays(year,monthIndex) || blocks.some((block,i) => block.date !== prefix+String(i+1).padStart(2,'0'))){
+          throw new Error('ตรวจปฏิทินต้นฉบับปีใหม่ไม่ผ่าน');
+        }
+        for(let col=layout.qtyStartCol;col<=layout.qtyEndCol;col++){
+          if(String(ws[cellAddr(layout.dateRow,col)]?.v ?? '').trim()) throw new Error('ยังมีหัว Revise ของปีเก่าคงเหลือ');
+        }
+        for(const block of blocks){
+          for(let row=block.start;row<=block.end;row++){
+            for(let col=2;col<=layout.qtyEndCol;col++){
+              if(String(ws[cellAddr(row,col)]?.v ?? '').trim()) throw new Error('ยังมีข้อมูลสินค้าหรือยอดของปีเก่าคงเหลือ');
+            }
+          }
+        }
+      }
+      return output;
+    }
+
+    function createBlankWeeklyOutboundYear(year){
+      const wb = XLSX.utils.book_new();
+      for(let month=0; month<12; month++){
+        const ws = createWeeklyOutboundSheet(year, month, [], null);
+        XLSX.utils.book_append_sheet(wb, ws, `${MONTH_SHORT_EN[month].toUpperCase()} ${year}`);
+      }
+      return XLSX.write(wb,{type:'array',bookType:'xlsx',cellStyles:true,compression:true});
+    }
+
     function createWeeklyOutboundSheet(year, monthIndex, allRows, extractDate){
       const st = excelBaseStyles();
       const days = monthDays(year, monthIndex);
@@ -6083,7 +6336,11 @@ ${fileName}
       const formulaStyle = { font:{sz:10, color:{rgb:'FF0000'}}, alignment:center, fill:{fgColor:{rgb:'FFF2CC'}}, numFmt:'#,##0.##', border };
 
       setCell(ws, 1, 5, 'Date ', greyHeader);
-      setCell(ws, 1, 6, dayDateText(extractDate || currentDate || `${year}-${String(monthIndex + 1).padStart(2,'0')}-01`), greyHeader);
+      for(let c=6; c<=22; c++){
+        const value = c === 6 && extractDate ? excelSerialFromDate(jsDateFromISO(extractDate)) : '';
+        const cell = setCell(ws, 1, c, value, greyHeader);
+        cell.z = 'd-mmm-yy';
+      }
       setCell(ws, 2, 1, `ตารางสรุปขาออก (Outbound) ตั้งแต่ 1 ถึง ${days} ${MONTH_FULL_TH[monthIndex]} ${String(year + 543).slice(-2)}`, titleStyle);
       ws['!merges'].push({s:{r:2,c:1}, e:{r:2,c:5}});
 
@@ -6161,18 +6418,15 @@ ${fileName}
       const revisionDate = weeklyOutboundRevisionDate(exportDate);
       const webRows = await getOutboundRowsForExportYear(year);
       const storedFiles = planFiles || await getStoredWeeklyOutboundPlanFilesForYear(year);
-      const originalTemplate = templateFile || await getStoredWeeklyOutboundMasterTemplateFile(year);
-      if(!originalTemplate){
-        alert(`ยังไม่ได้ตั้งไฟล์ต้นฉบับ Weekly 12 เดือน ปี ${year}\nกรุณากด “ตั้งไฟล์ต้นฉบับ Weekly 12 เดือน” ก่อน Export`);
-        return;
-      }
+      const originalTemplate = await prepareWeeklyOutboundExportTemplate(year, exportDate, templateFile);
+      const firstYearExport = originalTemplate.autoYearTemplate && !originalTemplate.isWorkingCopy;
 
       const planRecords = await parseWeeklyOutboundPlanFiles(storedFiles);
       const webRecords = weeklyOutboundWebRecords(webRows);
       const combined = combineWeeklyOutboundRecords(webRecords, planRecords)
         .filter(row => String(row.date).startsWith(`${year}-`));
 
-      if(!combined.length && !storedFiles.length && !webRows.length){
+      if(!originalTemplate.autoYearTemplate && !combined.length && !storedFiles.length && !webRows.length){
         alert('ยังไม่มีข้อมูลหน้าเว็บส่งออก และยังไม่ได้ตั้งไฟล์ STP/PTR สำหรับนำไปอัปเดต Weekly');
         return;
       }
@@ -6195,9 +6449,31 @@ ${fileName}
       // ดึงเดือนที่เลือกได้ทันทีทุกวัน + เดือนอื่นที่มีความเคลื่อนไหว
       // เดือนที่ไม่พบข้อมูลที่ประมวลผลได้จะคงต้นฉบับไว้ ไม่ล้างยอดเดิมเป็นศูนย์
       const weeklyUpdateScope = weeklyOutboundUpdatedMonthIndexes(storedFiles, webRows, year, exportDate);
-      const monthIndexesToUpdate = weeklyOutboundMonthsWithData(weeklyUpdateScope.monthIndexes, combined, year);
+      const selectedMonth = Number(exportDate.slice(5,7)) - 1;
+      // ต้นฉบับปีใหม่เปล่า: ดึงแผนล่วงหน้าที่มีทั้งปีและเริ่ม Original Plan วันที่เลือก
+      const scopeMonths = firstYearExport
+        ? Array.from({length:12},(_,i)=>i)
+        : originalTemplate.autoYearTemplate
+          ? [...new Set([...weeklyUpdateScope.monthIndexes,...Array.from({length:12 - selectedMonth},(_,i)=>selectedMonth+i)])]
+          : weeklyUpdateScope.monthIndexes;
+      const monthIndexesToUpdate = weeklyOutboundMonthsWithData(scopeMonths, combined, year);
+      // เดือนที่ไม่มีแผน สามารถเริ่มหัว Original/Revise ได้ถ้าชีทนั้นยังไม่มีสินค้า โดยไม่ไปล้างเดือนที่เคยมีข้อมูล
+      if(originalTemplate.autoYearTemplate && !monthIndexesToUpdate.includes(selectedMonth)){
+        const selectedName = findWeeklyOutboundTemplateSheetName(workbook,year,selectedMonth);
+        const selectedWs = workbook.Sheets[selectedName];
+        if(selectedWs){
+          const layout = weeklyOutboundTemplateLayout(selectedWs);
+          const blocks = weeklyOutboundFindDayBlocks(selectedWs,layout,year,selectedMonth);
+          const hasProducts = blocks.some(block => {
+            for(let r=block.start;r<=block.end;r++) if(String(selectedWs[cellAddr(r,2)]?.v || '').trim()) return true;
+            return false;
+          });
+          if(!hasProducts) monthIndexesToUpdate.push(selectedMonth);
+        }
+      }
+      monthIndexesToUpdate.sort((a,b)=>a-b);
       const skippedMonths = weeklyUpdateScope.monthIndexes.filter(index => !monthIndexesToUpdate.includes(index));
-      if(!monthIndexesToUpdate.length){
+      if(!monthIndexesToUpdate.length && !originalTemplate.autoYearTemplate){
         alert(`ไม่พบข้อมูล Weekly ที่ใช้ส่งออกได้สำหรับช่วงที่เลือก (${exportDate})\nกรุณาตรวจสอบไฟล์ STP/PTR และข้อมูลหน้า “ส่งออก”\nระบบยังไม่ได้แก้ไขหรือดาวน์โหลดไฟล์ต้นฉบับ`);
         return;
       }
@@ -6263,7 +6539,15 @@ ${err?.message || err}
         return;
       }
 
-      // ดาวน์โหลดเป็นไฟล์ใหม่เท่านั้น ต้นฉบับในฐานข้อมูลไม่ถูกแก้หรือเขียนทับ
+      // เก็บประวัติรอบดึงของปีที่ขึ้นอัตโนมัติแยกจาก master; ไฟล์ปีเก่ายังไม่เปลี่ยน
+      let workingWarning = '';
+      if(originalTemplate.autoYearTemplate && sheetUpdates.length){
+        try{ await persistWeeklyOutboundYearWorking(originalTemplate, exportDate, outputBuffer, outputName); }
+        catch(err){
+          console.error(err);
+          workingWarning = '\n\nบันทึกรอบ Revise สำหรับการดึงครั้งถัดไปไม่สำเร็จ แต่ดาวน์โหลดไฟล์นี้ได้ตามปกติ';
+        }
+      }
       downloadArrayBuffer(outputBuffer, outputName);
 
       const updateLines = sheetUpdates.map(update => {
@@ -6290,7 +6574,7 @@ ${err?.message || err}
         `Actual Ship ของทุกแถวจะยึดคอลัมน์รอบล่าสุดตามวันที่บนหัวตาราง
 
 ` +
-        `ดาวน์โหลดเป็นไฟล์ใหม่ครบ 12 เดือนแล้ว ต้นฉบับหลักยังคงเดิมทุกอย่าง`
+        `ดาวน์โหลดเป็นไฟล์ใหม่ครบ 12 เดือนแล้ว ต้นฉบับหลักยังคงเดิมทุกอย่าง${workingWarning}`
       );
       console.log(`Weekly Outbound all-year template updated: sheets=${sheetUpdates.map(x => x.sheetName).join(',')}, web=${webRecords.length}, plan=${planRecords.length}, combined=${combined.length}, added=${totalAdded}`);
 
@@ -6313,13 +6597,7 @@ ${err?.message || err}
           getStoredWeeklyOutboundMasterTemplateFile(year),
           getStoredWeeklyOutboundPlanFilesForYear(year)
         ]);
-        if(!masterTemplate){
-          alert(`กรุณากด “ตั้งไฟล์ต้นฉบับ Weekly 12 เดือน” แล้วเลือกไฟล์ต้นฉบับปี ${year} ก่อน\n\nไฟล์ Export จะถูกสร้างแยกและจะไม่เขียนทับต้นฉบับ`);
-          weeklyOutboundTemplateInput.value = '';
-          if(currentDate === exportDate) weeklyOutboundTemplateInput.click();
-          return;
-        }
-        if(!storedFiles.length){
+        if(masterTemplate && !masterTemplate.autoYearTemplate && !storedFiles.length){
           const ok = confirm('ยังไม่ได้ตั้งไฟล์ STP/PTR สำหรับปีนี้\n\nกด OK เพื่อตั้งไฟล์ STP ของเดือนที่เลือกก่อน หรือ Cancel เพื่อใช้ข้อมูลหน้าเว็บส่งออกอย่างเดียว');
           if(ok){
             weeklyOutboundStpInput.value = '';
@@ -6337,31 +6615,38 @@ ${err?.message || err}
       }
     }
 
+    function inboundRowsThroughDate(rows, exportDate){
+      const yearPrefix = String(exportDate).slice(0,4) + '-';
+      return (rows || []).filter(row => String(row.date || '').startsWith(yearPrefix) && String(row.date) <= exportDate);
+    }
+
     async function exportWeeklyInboundExcel(){
       if(!ensureExcelLibrary()) return;
-      const year = Number(currentDate.slice(0,4)) || new Date().getFullYear();
-      const rows = await getRowsForExportYear(year);
+      const exportDate = currentDate;
+      const year = weeklyOutboundTemplateYear(exportDate);
+      const rows = inboundRowsThroughDate(await getRowsForExportYear(year), exportDate);
       const wb = XLSX.utils.book_new();
       for(let month=0; month<12; month++){
         const monthRows = rows.filter(row => Number(String(row.date).slice(5,7)) === month + 1);
         const ws = createWeeklySheet(year, month, monthRows);
         XLSX.utils.book_append_sheet(wb, ws, sheetNameSafe(`Inbound ${MONTH_SHORT_EN[month]} ${year}`));
       }
-      downloadWorkbook(wb, `Weekly Inbound ${year}.xlsx`);
+      downloadWorkbook(wb, `Weekly Inbound ${year} - ${exportDate}.xlsx`);
     }
 
     async function exportBalanceInboundExcel(){
       if(!ensureExcelLibrary()) return;
-      const year = Number(currentDate.slice(0,4)) || new Date().getFullYear();
+      const exportDate = currentDate;
+      const year = weeklyOutboundTemplateYear(exportDate);
       try{
         const [rows,outboundRows] = await Promise.all([
           getRowsForExportYear(year), getOutboundRowsForExportYear(year)
         ]);
         const wb = XLSX.utils.book_new();
         for(let month=0; month<12; month++){
-          const monthRows = rows.filter(row => Number(String(row.date).slice(5,7)) === month + 1);
-          const monthOutboundRows = outboundRows.filter(row => Number(String(row.date).slice(5,7)) === month + 1);
-          const ws = createBalanceSheet(year, month, monthRows, monthOutboundRows);
+          const monthRows = inboundRowsThroughDate(rows, exportDate).filter(row => Number(String(row.date).slice(5,7)) === month + 1);
+          const monthOutboundRows = inboundRowsThroughDate(outboundRows, exportDate).filter(row => Number(String(row.date).slice(5,7)) === month + 1);
+          const ws = createBalanceSheet(year, month, monthRows, monthOutboundRows, exportDate);
           XLSX.utils.book_append_sheet(wb, ws, sheetNameSafe(`Balance product ${year} ${MONTH_SHORT_EN[month]}`));
         }
         // ให้ Excel คำนวณใหม่อัตโนมัติเมื่อเปิดไฟล์หรือแก้ไขตัวเลข
@@ -6371,7 +6656,7 @@ ${err?.message || err}
         const doc = weeklyOutboundXmlParse(await zip.file(path).async('string'), 'workbook.xml');
         weeklyOutboundXmlUpdateCalcProperties(doc);
         zip.file(path, new XMLSerializer().serializeToString(doc));
-        downloadArrayBuffer(await zip.generateAsync({type:'arraybuffer'}), `Balance Inbound ${year}.xlsx`);
+        downloadArrayBuffer(await zip.generateAsync({type:'arraybuffer'}), `Balance Inbound ${year} - ${exportDate}.xlsx`);
       }catch(err){
         console.error(err);
         alert(`สร้าง Balance ไม่สำเร็จ: ${err?.message || err}`);
